@@ -32,6 +32,7 @@
 | `--skip <正则>`                  | 无                          | 路径命中正则的文件**一律不压缩**，仍原样复制进输出目录；匹配相对输入根的 POSIX 路径，可重复 |
 | `--video-config <文件>`          | 脚本旁的 `media-compress.json` | 换成另一个 HandBrake 预设 JSON                             |
 | `--video-preset <名字>`          | 该文件里第一个预设                  | 从多预设文件里挑一个（**区分大小写**）                               |
+| `--force <image\|video\|audio\|all>` | 无                          | 指定类型的转换产物**一定保留**（即使没变小），并绕过该类型的“不值得转换”提前判断；可重复，`all` 表示全部。用于强制换格式/容器（如 mkv → mp4） |
 | `--image-quality <0-100>`      | `82`                       | 图像质量，越大越清晰                                          |
 | `--image-format <格式>`          | `original`                 | 图像输出格式：`original`/`jpeg`/`png`/`gif`/`webp`/`tiff`  |
 | `--image-strip-exif`           | 关                          | 去掉图像的 EXIF（含 GPS 等隐私信息）；默认保留                        |
@@ -60,6 +61,9 @@ media-compress ./media --copy-unprocessed no            # 只要压缩产物，�
 media-compress ./media --log no                         # 不写日志
 media-compress ./media --log D:\logs\run.log            # 写到指定文件（追加）
 media-compress ./media --video-preset 1080p-h265        # 用内置配置里的另一个预设
+media-compress ./media --video-preset 1080p-h265 --force video --skip '\.mp4$'  # 只把 mkv 强制转成 mp4，已是 mp4 的原样复制
+media-compress ./pics --image-format webp --force image   # 即使没变小也强制转成 webp
+media-compress ./music --audio-codec aac --force audio    # 即使没变小也强制转成 aac
 media-compress ./media --video-config D:\my-presets.json  # 换成自己的预设文件
 media-compress ./media --dry-run                        # 先看清楚会执行什么
 ```
@@ -242,7 +246,11 @@ note: source is already mp3 @ 286k, target 320k would not be smaller — skippin
 - **视频里的字幕轨**丢不丢完全看预设的 `SubtitleTrackSelectionBehavior`
 - 处理顺序是 **原样复制 → 图像 → 音频 → 视频**（视频最慢，放最后不拖住别的阶段）
 - HDR 视频、已是 `hevc/av1/vp9/vp8` 且码率不高的视频属于故意不动，不是失败，
-  也不会让退出码变成 1
+  也不会让退出码变成 1；加 `--force video` 可以强制转码（仍要求转码结果通过校验）
+- 视频转码后如果没比源小 5% 以上，默认会丢弃产物并原样复制源文件（日志里是
+  `[COPY] not worth compressing, copied as is`，扩展名保持源格式）。想无论大小都
+  保留转码结果（例如目标是把 `.mkv` 换成 `.mp4`），加 `--force video`（音频/图像用
+  `--force audio` / `--force image`，或 `--force all`）；检查 `mkv` 是否被跳过时看日志里的 `[COPY]` 行
 - 输出目录里已有同名非空文件即跳过；想重压某个文件，删掉它的输出再跑
 - **中间产物会自动清理**：编码时会在目标目录里生成 `<名字>-<pid>-<序号>.mctmp` 这类
   临时文件，每个用完即删；如果进程被强杀留下残留，**下次运行开始时会自动清掉**

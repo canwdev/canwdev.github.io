@@ -590,8 +590,11 @@ def bitrate_wont_shrink(source_bps: int, target: str) -> bool:
 
 
 def compress_audio(ffmpeg: str, ffprobe: str, src: Path, target: Path, codec: str,
-                   bitrate: str, dry_run: bool) -> tuple[int, str]:
+                   bitrate: str, dry_run: bool, force: bool = False) -> tuple[int, str]:
     """转码单个音频文件，成功返回 (压缩后字节数, "")；失败或省得不够返回 (0, 原因)。
+
+    force=True 时跳过"码率不划算"的提前出口和"省得不够"的收尾判断，转码成功就保留
+    产物；用于明确要求换格式/重编的场景。标签与时长校验仍然必须通过。
 
     target 已由调用方通过 resolve_free_name 定好，这里只管写它。
 
@@ -611,7 +614,7 @@ def compress_audio(ffmpeg: str, ffprobe: str, src: Path, target: Path, codec: st
     # 才发现没省到（长音频一次就是几十秒）。
     # 只在**编码器相同**时判断：跨编码器时源码率没有可比性（opus 128k 的信息量约等于
     # mp3 256k），不能因为数字接近就跳过本该发生的转换。
-    if info["codec"] == codec and codec in LOSSY_AUDIO_CODECS \
+    if not force and info["codec"] == codec and codec in LOSSY_AUDIO_CODECS \
             and bitrate_wont_shrink(info["bit_rate"], bitrate):
         log(f"    note: source is already {codec} @ {info['bit_rate'] // 1000}k, "
             f"target {bitrate} would not be smaller — skipping re-encode")
@@ -662,8 +665,11 @@ def compress_audio(ffmpeg: str, ffprobe: str, src: Path, target: Path, codec: st
             if keeps_cover and info["has_cover"] and not check["has_cover"]:
                 return 0, "cover art was lost"
         size = temp.stat().st_size
-        if size >= src.stat().st_size or size > src.stat().st_size * (1 - AUDIO_MIN_SAVINGS):
+        if not force and (size >= src.stat().st_size
+                          or size > src.stat().st_size * (1 - AUDIO_MIN_SAVINGS)):
             return 0, "not_smaller"
+        if size <= 0:
+            return 0, "tool produced empty file"
         os.replace(temp, target)                      # 同卷改名，原子
         keep_timestamps(src, target)                  # ffmpeg 自己不会保留 mtime
         return size, ""
@@ -798,8 +804,12 @@ def webp_repair(path: Path) -> tuple[str, str]:
 
 
 def compress_image(caesium: str, src: Path, target: Path, quality: int, image_format: str,
-                   strip_exif: bool, max_edge: int, tmp: Path) -> tuple[int, str]:
+                   strip_exif: bool, max_edge: int, tmp: Path,
+                   force: bool = False) -> tuple[int, str]:
     """压缩单张图像，成功返回 (压缩后字节数, "")；失败或省得不够返回 (0, 原因)。
+
+    force=True 时即使产物没比源小也保留，用于明确要求换格式（如 png -> webp/jpeg）
+    的场景；webp 容器自检仍然必须通过。
 
     caesiumclt 的 `-e` 是"保留 EXIF"，所以 --image-strip-exif 是省掉该开关而
     不是加上某个开关。
@@ -845,8 +855,10 @@ def compress_image(caesium: str, src: Path, target: Path, quality: int, image_fo
         # 但绝不把"浏览器打不开"的 webp 当成成功结果。
         return 0, f"webp output rejected: {repair_note}"
     size = produced.stat().st_size
-    if not keeps_enough(src.stat().st_size, size):
+    if not force and not keeps_enough(src.stat().st_size, size):
         return 0, "not_smaller"
+    if size <= 0:
+        return 0, "tool produced empty file"
     target.parent.mkdir(parents=True, exist_ok=True)   # os.replace 不会建目标目录
     os.replace(produced, target)                  # 同卷改名，原子
     keep_timestamps(src, target)                  # 不依赖 caesiumclt 的 --keep-dates
@@ -855,8 +867,11 @@ def compress_image(caesium: str, src: Path, target: Path, quality: int, image_fo
 
 def compress_video(handbrake: str, ffprobe: str, src: Path, target: Path, temp: Path,
                    config_path: Path, preset_name: str, file_format: str,
-                   dry_run: bool) -> tuple[int, str]:
+                   dry_run: bool, force: bool = False) -> tuple[int, str]:
     """转码单个视频，成功返回 (压缩后字节数, "")；失败或省得不够返回 (0, 原因)。
+
+    force=True 时跳过"现代编码/HDR/省得不够"这几道提前放弃的判断，只要转码成功
+    就保留产物——用于明确要求换容器（如 mkv -> mp4）或重新编码的场景。
 
     明确传 `--format`：临时文件名是 `.mctmp`，HandBrake 没法从后缀推断容器。取值与
     预设里的 FileFormat 同域（av_mp4 等），所以结果和"让它自己推断"一致。
@@ -866,12 +881,13 @@ def compress_video(handbrake: str, ffprobe: str, src: Path, target: Path, temp: 
     except (RuntimeError, json.JSONDecodeError) as exc:
         return 0, f"cannot read metadata: {exc}"
 
-    if info["codec"] in MODERN_VIDEO_CODECS:
-        kbps = info["bitrate"] / 1000
-        if kbps and kbps <= 5500 * (info["height"] / 1080 or 1) * 1.2:
-            return 0, "modern_codec"
-    if info["transfer"].lower() in HDR_TRANSFERS:
-        return 0, "hdr"
+    if not force:
+        if info["codec"] in MODERN_VIDEO_CODECS:
+            kbps = info["bitrate"] / 1000
+            if kbps and kbps <= 5500 * (info["height"] / 1080 or 1) * 1.2:
+                return 0, "modern_codec"
+        if info["transfer"].lower() in HDR_TRANSFERS:
+            return 0, "hdr"
 
     command = [handbrake, "-i", str(src), "-o", str(temp),
                "--format", file_format,
@@ -894,8 +910,10 @@ def compress_video(handbrake: str, ffprobe: str, src: Path, target: Path, temp: 
         if broken:
             return 0, broken
         size = temp.stat().st_size
-        if not keeps_enough(src.stat().st_size, size):
+        if not force and not keeps_enough(src.stat().st_size, size):
             return 0, "not_smaller"
+        if size <= 0:
+            return 0, "tool produced empty file"
         os.replace(temp, target)
         keep_timestamps(src, target)                  # HandBrake 更不会保留 mtime
         return size, ""
@@ -1144,6 +1162,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--video-preset", metavar="NAME", default=None,
                         help="preset to pick from --video-config (default: the first one). "
                              "Names are case-sensitive.")
+    parser.add_argument("--force", metavar="TYPE", action="append", default=[],
+                        choices=("image", "video", "audio", "all"),
+                        help="always keep the converted output for this media type even when "
+                             "it is not smaller, bypassing the 'not worth it' pre-checks "
+                             "(modern codec/HDR for video, bitrate check for audio). "
+                             "Repeatable; use 'all' for every type. Useful for forced format "
+                             "or container conversion (e.g. mkv -> mp4).")
     parser.add_argument("--audio-codec", choices=AUDIO_CODECS, default=DEFAULT_AUDIO_CODEC,
                         help=f"audio output codec (default: {DEFAULT_AUDIO_CODEC}). Every "
                              "audio file is converted except those already in this format. "
@@ -1495,6 +1520,10 @@ def compress_all(args, paths: list[Path], skip_res: tuple, config_path: Path,
           + ("" if args.copy_unprocessed == "yes"
              else "  [--copy-unprocessed no: output tree will be incomplete]"))
 
+    forced = set(args.force)
+    if "all" in forced:
+        forced = {"image", "video", "audio"}
+
     tmp_for: dict[Path, Path] = {}            # 输出根 -> 本次运行在该卷上的临时目录
     tmp_dirs: set[Path] = set()               # 本次运行建出的临时目录，finally 清理
     tmp_lock = Lock()                         # 保护上面两个共享集合
@@ -1587,11 +1616,13 @@ def compress_all(args, paths: list[Path], skip_res: tuple, config_path: Path,
                 tmp_dirs.add(tmp)             # 登记后即使中断也会被清理
             new_size, reason = compress_image(found["caesium"], src, real_target,
                                               args.image_quality, args.image_format,
-                                              args.image_strip_exif, shrink, tmp)
+                                              args.image_strip_exif, shrink, tmp,
+                                              "image" in forced)
         if kind == "AUDIO":
             new_size, reason = compress_audio(found["ffmpeg"], found["ffprobe"], src,
                                               real_target, args.audio_codec,
-                                              args.audio_bitrate, args.dry_run)
+                                              args.audio_bitrate, args.dry_run,
+                                              "audio" in forced)
             if reason == "dry_run":
                 return tag, src, target, size, 0, "DRY", ""
         elif kind == "VIDEO":
@@ -1599,7 +1630,7 @@ def compress_all(args, paths: list[Path], skip_res: tuple, config_path: Path,
             new_size, reason = compress_video(found["handbrake"], found["ffprobe"], src,
                                               real_target, temp_file_for(real_target),
                                               config_path, preset_name, file_format,
-                                              args.dry_run)
+                                              args.dry_run, "video" in forced)
             if reason == "dry_run":
                 return tag, src, target, size, 0, "DRY", ""
 
@@ -1636,7 +1667,11 @@ def compress_all(args, paths: list[Path], skip_res: tuple, config_path: Path,
             if word == "OK":
                 done += 1
                 saved += max(0, size - new_size)
-                ratio = f"-{100 * (size - new_size) / size:.0f}%" if size else "-0%"
+                if size:
+                    pct = 100 * (size - new_size) / size
+                    ratio = f"-{pct:.0f}%" if pct >= 0 else f"+{-pct:.0f}%"
+                else:
+                    ratio = "-0%"
                 log(f"{tag} [OK] {ratio}  "
                       f"{human(size)} -> {human(new_size)}  {target}")
             elif word == "COPY":
